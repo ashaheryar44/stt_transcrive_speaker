@@ -165,7 +165,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def resolve_capture_device(device: str | None) -> tuple[int | str | None, str]:
+def resolve_capture_device(
+    device: str | None, pulse_monitor: str | None
+) -> tuple[int | str | None, str]:
     """Resolve the capture device for system audio output and return a label."""
     if device is not None:
         if device.isdigit():
@@ -196,6 +198,13 @@ def resolve_capture_device(device: str | None) -> tuple[int | str | None, str]:
             if preferred_hostapi is None or dev.get("hostapi") == preferred_hostapi:
                 return idx, f"monitor device: {dev.get('name')}"
 
+    if pulse_monitor:
+        # Prefer the PulseAudio device and route capture via PULSE_SOURCE.
+        for idx, dev in enumerate(devices):
+            name = str(dev.get("name", "")).lower()
+            if name == "pulse" and dev.get("max_input_channels", 0) > 0:
+                return idx, f"pulse device (monitor via PULSE_SOURCE={pulse_monitor})"
+
     # If PulseAudio is present, prefer the generic pulse device.
     for idx, dev in enumerate(devices):
         name = str(dev.get("name", "")).lower()
@@ -225,7 +234,7 @@ def build_loopback_settings(device_index: int | str | None) -> sd.WasapiSettings
 
 
 def configure_pulse_monitor(auto_enabled: bool) -> str | None:
-    """Set the PulseAudio default source to a monitor when available."""
+    """Discover a PulseAudio monitor source without changing system defaults."""
     if platform.system() != "Linux" or not auto_enabled:
         return None
     try:
@@ -237,24 +246,11 @@ def configure_pulse_monitor(auto_enabled: bool) -> str | None:
         )
     except Exception:
         return None
-    monitor_source = None
     for line in result.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2 and parts[1].endswith(".monitor"):
-            monitor_source = parts[1]
-            break
-    if not monitor_source:
-        return None
-    try:
-        subprocess.run(
-            ["pactl", "set-default-source", monitor_source],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except Exception:
-        return None
-    return monitor_source
+            return parts[1]
+    return None
 
 
 
@@ -360,8 +356,11 @@ def main() -> None:
         print(sd.query_devices())
         return
 
-    configure_pulse_monitor(args.pulse_monitor_auto)
-    device, device_label = resolve_capture_device(args.device)
+    pulse_monitor = configure_pulse_monitor(args.pulse_monitor_auto)
+    if pulse_monitor:
+        # Route capture to the monitor source for this process only.
+        os.environ["PULSE_SOURCE"] = pulse_monitor
+    device, device_label = resolve_capture_device(args.device, pulse_monitor)
     loopback = build_loopback_settings(device)
     if platform.system() == "Windows" and loopback is None:
         raise SystemExit(
